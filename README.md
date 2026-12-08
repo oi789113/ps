@@ -1,5 +1,7 @@
 # 轻听 PureStream — 免登录省流后台听 YouTube
 
+> **APK 直接下载**：[PureStream-v1.0.0-debug.apk](https://github.com/oi789113/ps/raw/main/release/PureStream-v1.0.0-debug.apk)
+
 一款轻量、稳定、纯原生的 Android 音频播放应用：**无需登录任何账号**即可搜索 YouTube 视频、本地订阅常听频道、管理本地歌单，并通过实时解析纯音频直链（优先 `M4A`，其次 `WebM/Opus`）实现省电省流量的后台与锁屏听视频。
 
 ## 技术栈
