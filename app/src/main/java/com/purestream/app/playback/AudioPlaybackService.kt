@@ -7,11 +7,15 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -23,23 +27,54 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.purestream.app.MainActivity
 import com.purestream.app.PureStreamApp
 import com.purestream.app.R
+import com.purestream.app.data.model.ResolvedStream
+import com.purestream.app.data.model.VideoStreamOption
 import com.purestream.app.data.remote.DownloaderImpl
 
 /**
- * Native background & lock-screen audio playback engine built on AndroidX Media3 [MediaSessionService].
+ * Controller contract linking [AudioPlaybackService]'s [ExoPlayer] and MediaSource factories
+ * with [PlaybackQueueManager] for seamless Pure-Audio <-> Merged-Video switching.
+ */
+@OptIn(UnstableApi::class)
+interface ServicePlayerController {
+    val player: ExoPlayer
+
+    fun loadPureAudioSource(
+        resolved: ResolvedStream,
+        metadata: MediaMetadata,
+        startPositionMs: Long,
+        playWhenReady: Boolean
+    )
+
+    fun loadMergedVideoSource(
+        resolved: ResolvedStream,
+        videoOption: VideoStreamOption,
+        metadata: MediaMetadata,
+        startPositionMs: Long,
+        playWhenReady: Boolean
+    )
+
+    fun setVideoTrackDisabled(disabled: Boolean)
+
+    fun invalidateSessionCommands()
+}
+
+/**
+ * Native background, lock-screen, and HD video playback engine built on Media3 [MediaSessionService].
  *
  * Capabilities:
- * - Automatic audio focus handling (pauses on phone calls or competing media)
- * - Auto-pause when headphones disconnect (`setHandleAudioBecomingNoisy(true)`)
- * - Network wake lock for stable screen-off streaming
- * - Lock screen & notification media controls: Play/Pause, Previous/Next, draggable Seek Bar,
- *   and custom -15s / +15s skip buttons.
+ * - Pure audio mode: loads audio-only stream for minimum data & battery usage
+ * - Video mode: uses [MergingMediaSource] to combine adaptive HD `videoOnlyStream` (1080p/720p/480p/360p)
+ *   with high-bitrate `audioStream` (or falls back to muxed `videoStreams` / HLS)
+ * - Zero-interruption background/audio switch via `TrackSelectionParameters.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)`
+ * - Automatic audio focus handling, becoming-noisy headphone disconnect auto-pause, and lock-screen transport controls.
  */
 @OptIn(UnstableApi::class)
 class AudioPlaybackService : MediaSessionService() {
 
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var serviceController: ServicePlayerController? = null
 
     private val queueManager: PlaybackQueueManager
         get() = (application as PureStreamApp).playbackQueueManager
@@ -58,13 +93,17 @@ class AudioPlaybackService : MediaSessionService() {
             DownloaderImpl.getInstance().okHttpClient
         ).setUserAgent(DownloaderImpl.USER_AGENT)
 
+        val defaultMediaSourceFactory = DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(okHttpDataSourceFactory)
+        val progressiveMediaSourceFactory = ProgressiveMediaSource.Factory(okHttpDataSourceFactory)
+
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(okHttpDataSourceFactory))
+            .setMediaSourceFactory(defaultMediaSourceFactory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -150,10 +189,89 @@ class AudioPlaybackService : MediaSessionService() {
 
         mediaSession = session
 
-        queueManager.attachServicePlayer(player) {
-            // Notify connected system controllers whenever queue hasNext/hasPrevious state changes
-            mediaSession?.setCustomLayout(customButtons)
+        val controllerImpl = object : ServicePlayerController {
+            override val player: ExoPlayer = player
+
+            override fun loadPureAudioSource(
+                resolved: ResolvedStream,
+                metadata: MediaMetadata,
+                startPositionMs: Long,
+                playWhenReady: Boolean
+            ) {
+                setVideoTrackDisabled(false)
+                val audioItemBuilder = MediaItem.Builder()
+                    .setMediaId(resolved.track.videoUrl)
+                    .setUri(resolved.audioStreamUrl)
+                    .setMediaMetadata(metadata)
+                resolved.mimeType?.let { audioItemBuilder.setMimeType(it) }
+
+                val audioSource = defaultMediaSourceFactory.createMediaSource(audioItemBuilder.build())
+                player.setMediaSource(audioSource, startPositionMs)
+                player.playWhenReady = playWhenReady
+                player.prepare()
+            }
+
+            override fun loadMergedVideoSource(
+                resolved: ResolvedStream,
+                videoOption: VideoStreamOption,
+                metadata: MediaMetadata,
+                startPositionMs: Long,
+                playWhenReady: Boolean
+            ) {
+                setVideoTrackDisabled(false)
+
+                val mediaSource = if (videoOption.isVideoOnly) {
+                    val videoItemBuilder = MediaItem.Builder()
+                        .setMediaId(resolved.track.videoUrl)
+                        .setUri(videoOption.videoUrl)
+                        .setMediaMetadata(metadata)
+                    videoOption.mimeType?.let { videoItemBuilder.setMimeType(it) }
+
+                    val audioItemBuilder = MediaItem.Builder()
+                        .setMediaId(resolved.track.videoUrl)
+                        .setUri(resolved.audioStreamUrl)
+                        .setMediaMetadata(metadata)
+                    resolved.mimeType?.let { audioItemBuilder.setMimeType(it) }
+
+                    val videoSource = progressiveMediaSourceFactory.createMediaSource(videoItemBuilder.build())
+                    val audioSource = progressiveMediaSourceFactory.createMediaSource(audioItemBuilder.build())
+
+                    // Merge video-only stream with pure audio stream with period offset & duration clipping
+                    MergingMediaSource(true, true, videoSource, audioSource)
+                } else {
+                    // Fallback to muxed video+audio stream or live HLS stream
+                    val muxedItemBuilder = MediaItem.Builder()
+                        .setMediaId(resolved.track.videoUrl)
+                        .setUri(videoOption.videoUrl)
+                        .setMediaMetadata(metadata)
+                    videoOption.mimeType?.let { muxedItemBuilder.setMimeType(it) }
+                    defaultMediaSourceFactory.createMediaSource(muxedItemBuilder.build())
+                }
+
+                player.setMediaSource(mediaSource, startPositionMs)
+                player.playWhenReady = playWhenReady
+                player.prepare()
+            }
+
+            override fun setVideoTrackDisabled(disabled: Boolean) {
+                val currentlyDisabled = player.trackSelectionParameters
+                    .disabledTrackTypes
+                    .contains(C.TRACK_TYPE_VIDEO)
+                if (currentlyDisabled == disabled) return
+
+                player.trackSelectionParameters = player.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disabled)
+                    .build()
+            }
+
+            override fun invalidateSessionCommands() {
+                mediaSession?.setCustomLayout(customButtons)
+            }
         }
+
+        serviceController = controllerImpl
+        queueManager.attachServiceController(controllerImpl)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
@@ -168,10 +286,9 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        exoPlayer?.let { player ->
-            queueManager.detachServicePlayer(player)
-            player.release()
-        }
+        serviceController?.let { queueManager.detachServiceController(it) }
+        serviceController = null
+        exoPlayer?.release()
         exoPlayer = null
         mediaSession?.release()
         mediaSession = null
@@ -180,8 +297,7 @@ class AudioPlaybackService : MediaSessionService() {
 
     /**
      * Bridges MediaSession transport controls (lock screen / Bluetooth / notification Previous,
-     * Next, Rewind 15s, Fast-Forward 15s) directly to [PlaybackQueueManager], which dynamically
-     * resolves fresh YouTube audio stream URLs per track.
+     * Next, Rewind 15s, Fast-Forward 15s) directly to [PlaybackQueueManager].
      */
     private class QueueForwardingPlayer(
         wrapped: Player,

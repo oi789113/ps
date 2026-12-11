@@ -63,9 +63,26 @@ data class SubtitleCue(
     val text: String
 )
 
+data class VideoStreamOption(
+    val qualityLabel: String,
+    val height: Int,
+    val fps: Int,
+    val videoUrl: String,
+    val mimeType: String?,
+    val formatSuffix: String,
+    val codecLabel: String,
+    val isVideoOnly: Boolean
+)
+
+enum class PlayerDisplayMode(val label: String) {
+    VIDEO("视频"),
+    AUDIO("音频"),
+    SUBTITLE("字幕")
+}
+
 /**
- * Ephemeral result of resolving a YouTube video's pure audio stream and available subtitle tracks.
- * NEVER persisted to Room.
+ * Ephemeral result of resolving a YouTube video's pure audio stream, video quality streams,
+ * and available subtitle tracks. NEVER persisted to Room.
  */
 data class ResolvedStream(
     val track: TrackItem,
@@ -73,7 +90,9 @@ data class ResolvedStream(
     val mimeType: String?,
     val bitrateKbps: Int,
     val formatSuffix: String,
-    val subtitles: List<SubtitleTrack> = emptyList()
+    val subtitles: List<SubtitleTrack> = emptyList(),
+    val videoOptions: List<VideoStreamOption> = emptyList(),
+    val defaultVideoQuality: String? = null
 )
 
 enum class SearchFilter(val label: String) {

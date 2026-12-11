@@ -1,10 +1,20 @@
 package com.purestream.app.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.os.SystemClock
+import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,16 +39,21 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hd
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
@@ -67,6 +82,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -74,6 +90,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,16 +99,28 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.purestream.app.data.model.ChannelItem
+import com.purestream.app.data.model.PlayerDisplayMode
 import com.purestream.app.data.model.SubtitleCue
 import com.purestream.app.data.model.SubtitleTrack
 import com.purestream.app.data.model.TrackItem
+import com.purestream.app.data.model.VideoStreamOption
 import com.purestream.app.playback.PlaybackUiState
 import com.purestream.app.ui.SubtitleUiState
 import com.purestream.app.util.FormatUtils
@@ -102,15 +131,17 @@ private val SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 private val SLEEP_TIMER_MINUTES = listOf(15, 30, 60)
 private const val USER_SCROLL_HOLD_MS = 3_000L
 
-@OptIn(ExperimentalMaterial3Api::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@OptIn(UnstableApi::class)
 @Composable
 fun FullPlayerScreen(
     playbackState: PlaybackUiState,
     subtitleState: SubtitleUiState,
+    exoPlayer: ExoPlayer?,
     isAuthorSubscribed: Boolean,
     onCollapse: () -> Unit,
-    onToggleSubtitleMode: () -> Unit,
-    onSetSubtitleMode: (Boolean) -> Unit,
+    onSelectDisplayMode: (PlayerDisplayMode) -> Unit,
+    onSelectVideoQuality: (String) -> Unit,
     onSelectSubtitleTrack: (SubtitleTrack?) -> Unit,
     onRetrySubtitleLoad: () -> Unit,
     onSubtitleCueClick: (SubtitleCue) -> Unit,
@@ -128,8 +159,65 @@ fun FullPlayerScreen(
     onJumpToQueueIndex: (Int) -> Unit
 ) {
     val track = playbackState.currentTrack ?: return
+    val context = LocalContext.current
+    val view = LocalView.current
 
-    BackHandler(onBack = onCollapse)
+    var isLandscapeFullscreen by rememberSaveable { mutableStateOf(false) }
+
+    // Automatically exit landscape fullscreen if user switches away from VIDEO mode
+    LaunchedEffect(playbackState.displayMode) {
+        if (playbackState.displayMode != PlayerDisplayMode.VIDEO && isLandscapeFullscreen) {
+            isLandscapeFullscreen = false
+        }
+    }
+
+    // Manage orientation & immersive system bars for Landscape Fullscreen mode
+    DisposableEffect(isLandscapeFullscreen) {
+        val activity = context.findActivity()
+        val window = activity?.window
+        val insetsController = if (window != null) {
+            WindowCompat.getInsetsController(window, view)
+        } else {
+            null
+        }
+
+        if (isLandscapeFullscreen) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            insetsController?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            insetsController?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+        }
+
+        onDispose {
+            if (!isLandscapeFullscreen) {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                insetsController?.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    // Always restore unspecified orientation & system bars when FullPlayerScreen leaves composition
+    DisposableEffect(Unit) {
+        onDispose {
+            val activity = context.findActivity()
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity?.window?.let { win ->
+                WindowCompat.getInsetsController(win, view)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    BackHandler {
+        if (isLandscapeFullscreen) {
+            isLandscapeFullscreen = false
+        } else {
+            onCollapse()
+        }
+    }
 
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragFraction by remember { mutableFloatStateOf(0f) }
@@ -138,381 +226,456 @@ fun FullPlayerScreen(
     var showTimerDialog by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showQualitySheet by remember { mutableStateOf(false) }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+    val activeSubtitleCue = if (!subtitleState.isDisabledByUser && subtitleState.selectedTrack != null) {
+        subtitleState.cues.getOrNull(subtitleState.activeCueIndex)
+    } else {
+        null
+    }
+
+    if (isLandscapeFullscreen && playbackState.displayMode == PlayerDisplayMode.VIDEO) {
+        LandscapeFullscreenVideoPlayer(
+            track = track,
+            playbackState = playbackState,
+            exoPlayer = exoPlayer,
+            activeSubtitleCue = activeSubtitleCue,
+            onExitFullscreen = { isLandscapeFullscreen = false },
+            onTogglePlayPause = onTogglePlayPause,
+            onRewind15 = onRewind15,
+            onForward15 = onForward15,
+            onSkipPrevious = onSkipPrevious,
+            onSkipNext = onSkipNext,
+            onSeekTo = onSeekTo,
+            onOpenQualitySheet = { showQualitySheet = true },
+            onOpenSubtitleSheet = { showSubtitleSheet = true },
+            onOpenSpeedDialog = { showSpeedDialog = true }
+        )
+    } else {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
         ) {
-            // Top bar: Collapse | Cover / Lyrics Switcher | CC & Queue Buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCollapse) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "收起播放器",
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    PlayerViewModeSwitcher(
-                        isSubtitleMode = subtitleState.isSubtitleMode,
-                        onSelectSubtitleMode = onSetSubtitleMode
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = playbackState.audioFormatInfo ?: "纯音频省流直链",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                IconButton(onClick = { showSubtitleSheet = true }) {
-                    Icon(
-                        imageVector = Icons.Default.ClosedCaption,
-                        contentDescription = "字幕语言选择",
-                        tint = if (subtitleState.selectedTrack != null) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                }
-
-                IconButton(onClick = { showQueueDialog = true }) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                        contentDescription = "播放队列"
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Central Hero Area: Cover Mode vs Lyrics-Style Synchronized Subtitle Mode
-            Box(
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (!subtitleState.isSubtitleMode) {
-                    CoverHeroSection(
-                        track = track,
-                        subtitleState = subtitleState,
-                        onSwitchToSubtitles = onToggleSubtitleMode
-                    )
-                } else {
-                    LyricsSubtitleSection(
-                        isTrackResolving = playbackState.isResolving,
-                        subtitleState = subtitleState,
-                        onCueClick = onSubtitleCueClick,
-                        onOpenLanguageSheet = { showSubtitleSheet = true },
-                        onRetryLoad = onRetrySubtitleLoad,
-                        onSwitchToCover = { onSetSubtitleMode(false) }
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Title + Author + Quick Subscribe Row
-            Text(
-                text = track.title,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+                // Top bar: Collapse | 3-Way Mode Switcher (视频 / 音频 / 字幕) | CC & Queue Buttons
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = track.uploaderUrl.isNotBlank()) {
-                            onOpenAuthorChannel(
-                                ChannelItem(
-                                    channelUrl = track.uploaderUrl,
-                                    name = track.uploaderName,
-                                    avatarUrl = track.uploaderAvatarUrl
-                                )
-                            )
-                        }
-                        .padding(vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = track.uploaderName.ifBlank { "未知作者" },
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                if (isAuthorSubscribed) {
-                    FilledTonalButton(
-                        onClick = onToggleAuthorSubscribe,
-                        enabled = track.uploaderUrl.isNotBlank()
-                    ) {
-                        Text("已订阅")
-                    }
-                } else {
-                    Button(
-                        onClick = onToggleAuthorSubscribe,
-                        enabled = track.uploaderUrl.isNotBlank()
-                    ) {
-                        Text("订阅频道")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Draggable Progress Bar
-            val durationMs = playbackState.durationMs.coerceAtLeast(0L)
-            val liveFraction = if (durationMs > 0L) {
-                (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-            val displayedFraction = if (isDraggingSlider) sliderDragFraction else liveFraction
-            val displayedPosMs = if (isDraggingSlider) {
-                (sliderDragFraction * durationMs).toLong()
-            } else {
-                playbackState.positionMs
-            }
-
-            Slider(
-                value = displayedFraction,
-                onValueChange = { value ->
-                    isDraggingSlider = true
-                    sliderDragFraction = value
-                },
-                onValueChangeFinished = {
-                    val targetMs = (sliderDragFraction * durationMs).toLong()
-                    isDraggingSlider = false
-                    onSeekTo(targetMs)
-                },
-                enabled = durationMs > 0L && !playbackState.isResolving,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = FormatUtils.formatMillis(displayedPosMs),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = FormatUtils.formatMillis(durationMs),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Primary Transport Controls: Prev | -15s | Play/Pause | +15s | Next
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onSkipPrevious,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SkipPrevious,
-                        contentDescription = "上一首",
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(
-                        onClick = onRewind15,
-                        enabled = !playbackState.isResolving,
-                        modifier = Modifier.size(44.dp)
-                    ) {
+                    IconButton(onClick = onCollapse) {
                         Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "快退 15 秒",
-                            modifier = Modifier.size(26.dp)
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "收起播放器",
+                            modifier = Modifier.size(30.dp)
                         )
                     }
-                    Text(
-                        text = "-15s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
 
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    shape = CircleShape,
-                    modifier = Modifier.size(68.dp)
-                ) {
-                    if (playbackState.isResolving || playbackState.isBuffering) {
-                        CircularProgressIndicator(
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(28.dp),
-                            strokeWidth = 3.dp
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (playbackState.isPlaying) {
-                                Icons.Default.Pause
-                            } else {
-                                Icons.Default.PlayArrow
-                            },
-                            contentDescription = if (playbackState.isPlaying) "暂停" else "播放",
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                }
-
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(
-                        onClick = onForward15,
-                        enabled = !playbackState.isResolving,
-                        modifier = Modifier.size(44.dp)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "快进 15 秒",
-                            modifier = Modifier.size(26.dp)
+                        PlayerDisplayModeSwitcher(
+                            currentMode = playbackState.displayMode,
+                            onSelectMode = onSelectDisplayMode
                         )
-                    }
-                    Text(
-                        text = "+15s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
-                    onClick = onSkipNext,
-                    enabled = playbackState.hasNext && !playbackState.isResolving,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SkipNext,
-                        contentDescription = "下一首",
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Secondary Actions: Playback Speed | Subtitles/CC | Sleep Timer | Add to Playlist
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AssistChip(
-                    onClick = { showSpeedDialog = true },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Speed,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    label = {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        val statusSubtitle = when (playbackState.displayMode) {
+                            PlayerDisplayMode.VIDEO -> buildString {
+                                append(playbackState.selectedVideoQuality ?: "高清视频")
+                                playbackState.audioFormatInfo?.let { append(" + $it") }
+                            }
+                            PlayerDisplayMode.AUDIO, PlayerDisplayMode.SUBTITLE -> {
+                                "纯音频省流 · ${playbackState.audioFormatInfo ?: "实时音频直链"}"
+                            }
+                        }
                         Text(
-                            text = String.format(Locale.US, "%.2fx", playbackState.playbackSpeed)
-                                .replace(".00x", ".0x")
-                                .replace("0x", "x")
-                                .let { if (it.endsWith(".x")) it.replace(".x", ".0x") else it }
+                            text = statusSubtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                )
 
-                AssistChip(
-                    onClick = { showSubtitleSheet = true },
-                    leadingIcon = {
+                    IconButton(onClick = { showSubtitleSheet = true }) {
                         Icon(
-                            Icons.Default.Subtitles,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = if (subtitleState.selectedTrack != null) {
+                            imageVector = Icons.Default.ClosedCaption,
+                            contentDescription = "字幕语言选择",
+                            tint = if (subtitleState.selectedTrack != null && !subtitleState.isDisabledByUser) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
-                    },
-                    label = {
-                        Text(
-                            text = subtitleState.selectedTrack?.languageTag
-                                ?.uppercase(Locale.ROOT)
-                                ?.take(5)
-                                ?: "字幕"
+                    }
+
+                    IconButton(onClick = { showQueueDialog = true }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = "播放队列"
                         )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Central Hero Area: VIDEO | AUDIO (Cover) | SUBTITLE (Lyrics)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when (playbackState.displayMode) {
+                        PlayerDisplayMode.VIDEO -> {
+                            PortraitVideoHeroSection(
+                                playbackState = playbackState,
+                                exoPlayer = exoPlayer,
+                                activeSubtitleCue = activeSubtitleCue,
+                                onOpenQualitySheet = { showQualitySheet = true },
+                                onEnterFullscreen = { isLandscapeFullscreen = true },
+                                onSwitchToAudio = { onSelectDisplayMode(PlayerDisplayMode.AUDIO) }
+                            )
+                        }
+
+                        PlayerDisplayMode.AUDIO -> {
+                            CoverHeroSection(
+                                track = track,
+                                activeSubtitleCue = activeSubtitleCue,
+                                hasVideoOptions = playbackState.availableVideoOptions.isNotEmpty(),
+                                onSwitchToVideo = { onSelectDisplayMode(PlayerDisplayMode.VIDEO) },
+                                onSwitchToSubtitles = { onSelectDisplayMode(PlayerDisplayMode.SUBTITLE) }
+                            )
+                        }
+
+                        PlayerDisplayMode.SUBTITLE -> {
+                            LyricsSubtitleSection(
+                                isTrackResolving = playbackState.isResolving,
+                                subtitleState = subtitleState,
+                                onCueClick = onSubtitleCueClick,
+                                onOpenLanguageSheet = { showSubtitleSheet = true },
+                                onRetryLoad = onRetrySubtitleLoad,
+                                onSwitchToCover = { onSelectDisplayMode(PlayerDisplayMode.AUDIO) }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Title + Author + Quick Subscribe Row
+                Text(
+                    text = track.title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth()
                 )
 
-                val timerSec = playbackState.sleepTimerRemainingSec
-                AssistChip(
-                    onClick = { showTimerDialog = true },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Bedtime,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    label = {
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = track.uploaderUrl.isNotBlank()) {
+                                onOpenAuthorChannel(
+                                    ChannelItem(
+                                        channelUrl = track.uploaderUrl,
+                                        name = track.uploaderName,
+                                        avatarUrl = track.uploaderAvatarUrl
+                                    )
+                                )
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = if (timerSec != null) {
-                                FormatUtils.formatDuration(timerSec)
-                            } else {
-                                "定时"
+                            text = track.uploaderName.ifBlank { "未知作者" },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    if (isAuthorSubscribed) {
+                        FilledTonalButton(
+                            onClick = onToggleAuthorSubscribe,
+                            enabled = track.uploaderUrl.isNotBlank()
+                        ) {
+                            Text("已订阅")
+                        }
+                    } else {
+                        Button(
+                            onClick = onToggleAuthorSubscribe,
+                            enabled = track.uploaderUrl.isNotBlank()
+                        ) {
+                            Text("订阅频道")
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Draggable Progress Bar
+                val durationMs = playbackState.durationMs.coerceAtLeast(0L)
+                val liveFraction = if (durationMs > 0L) {
+                    (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val displayedFraction = if (isDraggingSlider) sliderDragFraction else liveFraction
+                val displayedPosMs = if (isDraggingSlider) {
+                    (sliderDragFraction * durationMs).toLong()
+                } else {
+                    playbackState.positionMs
+                }
+
+                Slider(
+                    value = displayedFraction,
+                    onValueChange = { value ->
+                        isDraggingSlider = true
+                        sliderDragFraction = value
+                    },
+                    onValueChangeFinished = {
+                        val targetMs = (sliderDragFraction * durationMs).toLong()
+                        isDraggingSlider = false
+                        onSeekTo(targetMs)
+                    },
+                    enabled = durationMs > 0L && !playbackState.isResolving,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = FormatUtils.formatMillis(displayedPosMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = FormatUtils.formatMillis(durationMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Primary Transport Controls: Prev | -15s | Play/Pause | +15s | Next
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onSkipPrevious,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipPrevious,
+                            contentDescription = "上一首",
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = onRewind15,
+                            enabled = !playbackState.isResolving,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Replay10,
+                                contentDescription = "快退 15 秒",
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Text(
+                            text = "-15s",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = CircleShape,
+                        modifier = Modifier.size(68.dp)
+                    ) {
+                        if (playbackState.isResolving || playbackState.isBuffering) {
+                            CircularProgressIndicator(
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 3.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (playbackState.isPlaying) {
+                                    Icons.Default.Pause
+                                } else {
+                                    Icons.Default.PlayArrow
+                                },
+                                contentDescription = if (playbackState.isPlaying) "暂停" else "播放",
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = onForward15,
+                            enabled = !playbackState.isResolving,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Forward10,
+                                contentDescription = "快进 15 秒",
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Text(
+                            text = "+15s",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onSkipNext,
+                        enabled = playbackState.hasNext && !playbackState.isResolving,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipNext,
+                            contentDescription = "下一首",
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Secondary Actions: Quality (when video available) | Speed | Timer | Add to Playlist
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (playbackState.availableVideoOptions.isNotEmpty()) {
+                        AssistChip(
+                            onClick = { showQualitySheet = true },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.HighQuality,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = if (playbackState.displayMode == PlayerDisplayMode.VIDEO) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            },
+                            label = {
+                                Text(text = playbackState.selectedVideoQuality ?: "画质")
                             }
                         )
                     }
-                )
 
-                AssistChip(
-                    onClick = { onAddToPlaylist(track) },
-                    leadingIcon = {
-                        Icon(
-                            Icons.AutoMirrored.Filled.PlaylistAdd,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    label = { Text("收藏") }
-                )
+                    AssistChip(
+                        onClick = { showSpeedDialog = true },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Speed,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = String.format(Locale.US, "%.2fx", playbackState.playbackSpeed)
+                                    .replace(".00x", ".0x")
+                                    .replace("0x", "x")
+                                    .let { if (it.endsWith(".x")) it.replace(".x", ".0x") else it }
+                            )
+                        }
+                    )
+
+                    val timerSec = playbackState.sleepTimerRemainingSec
+                    AssistChip(
+                        onClick = { showTimerDialog = true },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Bedtime,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = if (timerSec != null) {
+                                    FormatUtils.formatDuration(timerSec)
+                                } else {
+                                    "定时"
+                                }
+                            )
+                        }
+                    )
+
+                    AssistChip(
+                        onClick = { onAddToPlaylist(track) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text("收藏") }
+                    )
+                }
             }
+        }
+    }
+
+    // Video Quality Picker ModalBottomSheet
+    if (showQualitySheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showQualitySheet = false },
+            sheetState = sheetState
+        ) {
+            VideoQualityPickerContent(
+                options = playbackState.availableVideoOptions,
+                selectedQuality = playbackState.selectedVideoQuality,
+                isPureAudioMode = playbackState.displayMode != PlayerDisplayMode.VIDEO,
+                onSelectQuality = { quality ->
+                    onSelectVideoQuality(quality)
+                    showQualitySheet = false
+                },
+                onSwitchToPureAudio = {
+                    isLandscapeFullscreen = false
+                    onSelectDisplayMode(PlayerDisplayMode.AUDIO)
+                    showQualitySheet = false
+                }
+            )
         }
     }
 
@@ -525,7 +688,7 @@ fun FullPlayerScreen(
         ) {
             SubtitleTrackPickerContent(
                 availableTracks = subtitleState.availableTracks,
-                selectedTrack = subtitleState.selectedTrack,
+                selectedTrack = subtitleState.selectedTrack.takeIf { !subtitleState.isDisabledByUser },
                 onSelectTrack = { chosen ->
                     onSelectSubtitleTrack(chosen)
                     showSubtitleSheet = false
@@ -691,9 +854,9 @@ fun FullPlayerScreen(
 }
 
 @Composable
-private fun PlayerViewModeSwitcher(
-    isSubtitleMode: Boolean,
-    onSelectSubtitleMode: (Boolean) -> Unit
+private fun PlayerDisplayModeSwitcher(
+    currentMode: PlayerDisplayMode,
+    onSelectMode: (PlayerDisplayMode) -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -703,16 +866,13 @@ private fun PlayerViewModeSwitcher(
             modifier = Modifier.padding(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ModePillButton(
-                label = "封面",
-                selected = !isSubtitleMode,
-                onClick = { onSelectSubtitleMode(false) }
-            )
-            ModePillButton(
-                label = "歌词字幕",
-                selected = isSubtitleMode,
-                onClick = { onSelectSubtitleMode(true) }
-            )
+            PlayerDisplayMode.entries.forEach { mode ->
+                ModePillButton(
+                    label = mode.label,
+                    selected = currentMode == mode,
+                    onClick = { onSelectMode(mode) }
+                )
+            }
         }
     }
 }
@@ -737,7 +897,7 @@ private fun ModePillButton(
             .clip(RoundedCornerShape(16.dp))
             .background(bgColor)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 5.dp),
+            .padding(horizontal = 13.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -748,10 +908,499 @@ private fun ModePillButton(
     }
 }
 
+/**
+ * Media3 [PlayerView] Compose wrapper with built-in controls disabled so it blends seamlessly
+ * with our Material 3 Compose controls and in-video subtitle overlay.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+private fun ExoVideoSurface(
+    exoPlayer: ExoPlayer?,
+    keepScreenOn: Boolean,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                useController = false
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                setKeepContentOnPlayerReset(true)
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+        },
+        update = { playerView ->
+            if (playerView.player !== exoPlayer) {
+                playerView.player = exoPlayer
+            }
+            playerView.keepScreenOn = keepScreenOn
+        },
+        onRelease = { playerView ->
+            playerView.player = null
+        }
+    )
+}
+
+@Composable
+private fun PortraitVideoHeroSection(
+    playbackState: PlaybackUiState,
+    exoPlayer: ExoPlayer?,
+    activeSubtitleCue: SubtitleCue?,
+    onOpenQualitySheet: () -> Unit,
+    onEnterFullscreen: () -> Unit,
+    onSwitchToAudio: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            ExoVideoSurface(
+                exoPlayer = exoPlayer,
+                keepScreenOn = playbackState.isPlaying,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            if (playbackState.isResolving || playbackState.isBuffering) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier.size(36.dp),
+                    strokeWidth = 3.dp
+                )
+            }
+
+            // Top-right quick toolbar inside video: Pure-Audio power-saver button & Quality button
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                VideoOverlayChip(
+                    label = "切纯音频",
+                    onClick = onSwitchToAudio
+                )
+                VideoOverlayChip(
+                    label = playbackState.selectedVideoQuality ?: "画质",
+                    onClick = onOpenQualitySheet
+                )
+            }
+
+            // Bottom-right Landscape Fullscreen trigger
+            Surface(
+                color = Color.Black.copy(alpha = 0.6f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clickable(onClick = onEnterFullscreen)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Fullscreen,
+                    contentDescription = "横屏全屏",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .padding(6.dp)
+                        .size(22.dp)
+                )
+            }
+
+            // Bottom center In-Video Synchronized Subtitle Overlay (semi-transparent black bg + white text)
+            if (activeSubtitleCue != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 14.dp, end = 46.dp, bottom = 10.dp)
+                ) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = activeSubtitleCue.text,
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 13.5.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = "锁屏或退至后台时将自动关闭视频流、零断流继续省流听音频",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun VideoOverlayChip(
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = Color.Black.copy(alpha = 0.62f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+}
+
+/**
+ * Immersive Landscape Fullscreen video player with auto-hiding HUD controls,
+ * quality/CC/speed switchers, and bottom synchronized subtitle overlay.
+ */
+@Composable
+private fun LandscapeFullscreenVideoPlayer(
+    track: TrackItem,
+    playbackState: PlaybackUiState,
+    exoPlayer: ExoPlayer?,
+    activeSubtitleCue: SubtitleCue?,
+    onExitFullscreen: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onRewind15: () -> Unit,
+    onForward15: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onSkipNext: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onOpenQualitySheet: () -> Unit,
+    onOpenSubtitleSheet: () -> Unit,
+    onOpenSpeedDialog: () -> Unit
+) {
+    var controlsVisible by remember { mutableStateOf(true) }
+    var lastInteractionTick by remember { mutableLongStateOf(0L) }
+    var isDraggingSlider by remember { mutableStateOf(false) }
+    var sliderDragFraction by remember { mutableFloatStateOf(0f) }
+
+    // Auto-hide HUD after 3.5 seconds while playing and not dragging slider
+    LaunchedEffect(controlsVisible, playbackState.isPlaying, isDraggingSlider, lastInteractionTick) {
+        if (controlsVisible && playbackState.isPlaying && !isDraggingSlider) {
+            delay(3_500L)
+            controlsVisible = false
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                controlsVisible = !controlsVisible
+                lastInteractionTick = SystemClock.elapsedRealtime()
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        ExoVideoSurface(
+            exoPlayer = exoPlayer,
+            keepScreenOn = playbackState.isPlaying,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        if (playbackState.isResolving || playbackState.isBuffering) {
+            CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier.size(44.dp),
+                strokeWidth = 3.5.dp
+            )
+        }
+
+        // In-Video Synchronized Subtitle Overlay at bottom of screen
+        if (activeSubtitleCue != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        start = 48.dp,
+                        end = 48.dp,
+                        bottom = if (controlsVisible) 76.dp else 24.dp
+                    )
+            ) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = activeSubtitleCue.text,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = 17.sp,
+                            lineHeight = 24.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+
+        // Auto-hiding HUD controls overlay
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.38f))
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                // Top HUD Row: Back | Title | Speed | CC | Quality
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onExitFullscreen) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "退出全屏",
+                            tint = Color.White
+                        )
+                    }
+
+                    Text(
+                        text = track.title,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    VideoOverlayChip(
+                        label = "${playbackState.playbackSpeed}x",
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onOpenSpeedDialog()
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    VideoOverlayChip(
+                        label = "字幕 CC",
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onOpenSubtitleSheet()
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    VideoOverlayChip(
+                        label = playbackState.selectedVideoQuality ?: "画质",
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onOpenQualitySheet()
+                        }
+                    )
+                }
+
+                // Center Transport Row: Prev | -15s | Play/Pause | +15s | Next
+                Row(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onSkipPrevious()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipPrevious,
+                            contentDescription = "上一首",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onRewind15()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Replay10,
+                            contentDescription = "快退 15 秒",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                lastInteractionTick = SystemClock.elapsedRealtime()
+                                onTogglePlayPause()
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (playbackState.isPlaying) {
+                                    Icons.Default.Pause
+                                } else {
+                                    Icons.Default.PlayArrow
+                                },
+                                contentDescription = if (playbackState.isPlaying) "暂停" else "播放",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onForward15()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Forward10,
+                            contentDescription = "快进 15 秒",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onSkipNext()
+                        },
+                        enabled = playbackState.hasNext
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipNext,
+                            contentDescription = "下一首",
+                            tint = if (playbackState.hasNext) Color.White else Color.White.copy(alpha = 0.35f),
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                }
+
+                // Bottom Seek Bar + Exit Fullscreen Button
+                val durationMs = playbackState.durationMs.coerceAtLeast(0L)
+                val liveFraction = if (durationMs > 0L) {
+                    (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val displayedFraction = if (isDraggingSlider) sliderDragFraction else liveFraction
+                val displayedPosMs = if (isDraggingSlider) {
+                    (sliderDragFraction * durationMs).toLong()
+                } else {
+                    playbackState.positionMs
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = FormatUtils.formatMillis(displayedPosMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+
+                    Slider(
+                        value = displayedFraction,
+                        onValueChange = { value ->
+                            isDraggingSlider = true
+                            sliderDragFraction = value
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                        },
+                        onValueChangeFinished = {
+                            val targetMs = (sliderDragFraction * durationMs).toLong()
+                            isDraggingSlider = false
+                            lastInteractionTick = SystemClock.elapsedRealtime()
+                            onSeekTo(targetMs)
+                        },
+                        enabled = durationMs > 0L && !playbackState.isResolving,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp)
+                    )
+
+                    Text(
+                        text = FormatUtils.formatMillis(durationMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    IconButton(onClick = onExitFullscreen) {
+                        Icon(
+                            imageVector = Icons.Default.FullscreenExit,
+                            contentDescription = "退出全屏",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CoverHeroSection(
     track: TrackItem,
-    subtitleState: SubtitleUiState,
+    activeSubtitleCue: SubtitleCue?,
+    hasVideoOptions: Boolean,
+    onSwitchToVideo: () -> Unit,
     onSwitchToSubtitles: () -> Unit
 ) {
     Column(
@@ -783,38 +1432,72 @@ private fun CoverHeroSection(
                 )
             }
 
-            // Hint pill on cover bottom-right to switch to Lyrics/Subtitle view
-            Surface(
-                color = Color.Black.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(12.dp),
+            // Quick switch pills on cover bottom-right: Watch Video & View Lyrics
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(10.dp)
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                if (hasVideoOptions) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.68f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onSwitchToVideo)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.OndemandVideo,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "看视频",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = Color.Black.copy(alpha = 0.68f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onSwitchToSubtitles)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Subtitles,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "点击看同步字幕",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Subtitles,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "看字幕",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
                 }
             }
         }
 
-        // Live 1-line mini lyric preview under cover when subtitles are available
-        val currentCue = subtitleState.cues.getOrNull(subtitleState.activeCueIndex)
-        if (currentCue != null) {
-            Spacer(modifier = Modifier.height(14.dp))
+        // Live 1-line mini lyric preview under cover when subtitles are active
+        if (activeSubtitleCue != null) {
+            Spacer(modifier = Modifier.height(12.dp))
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(12.dp),
@@ -823,13 +1506,13 @@ private fun CoverHeroSection(
                     .clickable(onClick = onSwitchToSubtitles)
             ) {
                 Text(
-                    text = currentCue.text,
+                    text = activeSubtitleCue.text,
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
                 )
             }
         }
@@ -887,7 +1570,7 @@ private fun LyricsSubtitleSection(
         modifier = Modifier.fillMaxSize()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Lyrics top mini toolbar: Return to Cover | Current Language / CC Switcher
+            // Lyrics top mini toolbar: Return to Audio Cover | Current Language / CC Switcher
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -896,7 +1579,7 @@ private fun LyricsSubtitleSection(
             ) {
                 TextButton(onClick = onSwitchToCover) {
                     Icon(
-                        imageVector = Icons.Default.Album,
+                        imageVector = Icons.Default.MusicNote,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
@@ -918,7 +1601,9 @@ private fun LyricsSubtitleSection(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = subtitleState.selectedTrack?.displayLabel ?: "字幕 / CC",
+                        text = subtitleState.selectedTrack
+                            ?.takeIf { !subtitleState.isDisabledByUser }
+                            ?.displayLabel ?: "字幕 / CC",
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -928,7 +1613,6 @@ private fun LyricsSubtitleSection(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-            // Main Subtitle Content States
             when {
                 isTrackResolving || subtitleState.isLoadingCues -> {
                     Box(
@@ -1158,6 +1842,158 @@ private fun SubtitleCueRow(
 }
 
 @Composable
+private fun VideoQualityPickerContent(
+    options: List<VideoStreamOption>,
+    selectedQuality: String?,
+    isPureAudioMode: Boolean,
+    onSelectQuality: (String) -> Unit,
+    onSwitchToPureAudio: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(bottom = 16.dp)
+    ) {
+        Text(
+            text = "视频画质与省流模式",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+        )
+
+        HorizontalDivider()
+
+        // Pure Audio Only power-saving option
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onSwitchToPureAudio)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.MusicNote,
+                contentDescription = null,
+                tint = if (isPureAudioMode) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "纯音频模式（极省流量）",
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (isPureAudioMode) FontWeight.Bold else FontWeight.Normal
+                    ),
+                    color = if (isPureAudioMode) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                )
+                Text(
+                    text = "不拉取任何视频流，最省电量与移动流量",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isPureAudioMode) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "已选中",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        if (options.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "当前内容暂无可选视频画质",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp)
+            ) {
+                items(
+                    items = options,
+                    key = { it.qualityLabel }
+                ) { option ->
+                    val isSelected = !isPureAudioMode && selectedQuality == option.qualityLabel
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectQuality(option.qualityLabel) }
+                            .padding(horizontal = 20.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (option.height >= 720) {
+                                Icons.Default.Hd
+                            } else {
+                                Icons.Default.OndemandVideo
+                            },
+                            contentDescription = null,
+                            tint = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (option.height >= 720) {
+                                    "${option.qualityLabel} 高清"
+                                } else {
+                                    option.qualityLabel
+                                },
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                ),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                            Text(
+                                text = buildString {
+                                    append("${option.formatSuffix} · ${option.codecLabel}")
+                                    if (option.fps > 30) append(" · ${option.fps}fps")
+                                    append(if (option.isVideoOnly) " · 独立高清音画合并" else " · 混合流")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "已选中",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SubtitleTrackPickerContent(
     availableTracks: List<SubtitleTrack>,
     selectedTrack: SubtitleTrack?,
@@ -1196,7 +2032,6 @@ private fun SubtitleTrackPickerContent(
                     .fillMaxWidth()
                     .heightIn(max = 380.dp)
             ) {
-                // Turn off subtitles option
                 item(key = "__off__") {
                     val isOffSelected = selectedTrack == null
                     Row(
@@ -1297,4 +2132,10 @@ private fun SubtitleTrackPickerContent(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

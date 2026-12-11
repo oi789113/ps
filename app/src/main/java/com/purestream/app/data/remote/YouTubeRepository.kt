@@ -10,6 +10,7 @@ import com.purestream.app.data.model.SubscriptionFeedResult
 import com.purestream.app.data.model.SubtitleCue
 import com.purestream.app.data.model.SubtitleTrack
 import com.purestream.app.data.model.TrackItem
+import com.purestream.app.data.model.VideoStreamOption
 import com.purestream.app.util.FormatUtils
 import com.purestream.app.util.SubtitleParser
 import com.purestream.app.util.YouTubeUrlParser
@@ -35,6 +36,7 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.SubtitlesStream
+import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.IOException
 import java.util.Locale
 
@@ -99,6 +101,13 @@ class YouTubeRepository {
             )
 
             val subtitleTracks = extractSubtitleTracks(streamInfo.subtitles)
+            val videoOptions = extractVideoOptions(
+                videoOnlyStreams = streamInfo.videoOnlyStreams,
+                muxedVideoStreams = streamInfo.videoStreams,
+                hlsUrl = streamInfo.hlsUrl,
+                canMergeWithPureAudio = selectedAudio != null
+            )
+            val defaultQuality = pickDefaultVideoQuality(videoOptions)
 
             ResolvedStream(
                 track = track,
@@ -106,7 +115,9 @@ class YouTubeRepository {
                 mimeType = mimeType,
                 bitrateKbps = bitrateKbps,
                 formatSuffix = formatSuffix,
-                subtitles = subtitleTracks
+                subtitles = subtitleTracks,
+                videoOptions = videoOptions,
+                defaultVideoQuality = defaultQuality
             )
         }
 
@@ -373,6 +384,137 @@ class YouTubeRepository {
         )
     }
 
+    private fun extractVideoOptions(
+        videoOnlyStreams: List<VideoStream>?,
+        muxedVideoStreams: List<VideoStream>?,
+        hlsUrl: String?,
+        canMergeWithPureAudio: Boolean
+    ): List<VideoStreamOption> {
+        data class Candidate(
+            val stream: VideoStream,
+            val tierHeight: Int,
+            val isVideoOnly: Boolean
+        )
+
+        val candidates = mutableListOf<Candidate>()
+
+        if (canMergeWithPureAudio && !videoOnlyStreams.isNullOrEmpty()) {
+            videoOnlyStreams.forEach { vs ->
+                if (vs.isUrl && !vs.content.isNullOrBlank()) {
+                    val h = resolveTierHeight(vs)
+                    if (h in 144..1080 && (vs.format == MediaFormat.MPEG_4 || vs.format == MediaFormat.WEBM)) {
+                        candidates.add(Candidate(vs, h, isVideoOnly = true))
+                    }
+                }
+            }
+        }
+
+        if (!muxedVideoStreams.isNullOrEmpty()) {
+            muxedVideoStreams.forEach { vs ->
+                if (vs.isUrl && !vs.content.isNullOrBlank()) {
+                    val h = resolveTierHeight(vs)
+                    if (h in 144..1080) {
+                        candidates.add(Candidate(vs, h, isVideoOnly = false))
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            if (!hlsUrl.isNullOrBlank()) {
+                return listOf(
+                    VideoStreamOption(
+                        qualityLabel = "自动 (直播)",
+                        height = 720,
+                        fps = 30,
+                        videoUrl = hlsUrl,
+                        mimeType = "application/x-mpegURL",
+                        formatSuffix = "HLS",
+                        codecLabel = "HLS",
+                        isVideoOnly = false
+                    )
+                )
+            }
+            return emptyList()
+        }
+
+        val sortedCandidates = candidates.sortedWith(
+            compareByDescending<Candidate> { it.tierHeight }
+                .thenBy { cand ->
+                    if (cand.stream.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP) 0 else 1
+                }
+                .thenBy { cand ->
+                    // Prefer video-only merged with high-bitrate pure audio over lower-bitrate muxed streams
+                    if (cand.isVideoOnly) 0 else 1
+                }
+                .thenBy { cand ->
+                    // Prefer MP4 H.264 first (universal hardware decode), then WebM VP9, then others, AV1 last
+                    val codecLower = cand.stream.codec?.lowercase(Locale.ROOT).orEmpty()
+                    val fmt = cand.stream.format
+                    when {
+                        fmt == MediaFormat.MPEG_4 && codecLower.startsWith("avc") -> 0
+                        fmt == MediaFormat.WEBM && (codecLower.startsWith("vp9") || codecLower.startsWith("vp09")) -> 1
+                        fmt == MediaFormat.MPEG_4 && !codecLower.startsWith("av01") -> 2
+                        fmt == MediaFormat.WEBM && !codecLower.startsWith("av01") -> 3
+                        else -> 4
+                    }
+                }
+                .thenByDescending { cand -> cand.stream.fps.coerceAtMost(60) }
+                .thenByDescending { cand -> cand.stream.bitrate }
+        )
+
+        return sortedCandidates
+            .distinctBy { "${it.tierHeight}p" }
+            .sortedByDescending { it.tierHeight }
+            .map { cand ->
+                val vs = cand.stream
+                val codecLower = vs.codec?.lowercase(Locale.ROOT).orEmpty()
+                val shortCodec = when {
+                    codecLower.startsWith("avc") -> "H.264"
+                    codecLower.startsWith("vp9") || codecLower.startsWith("vp09") -> "VP9"
+                    codecLower.startsWith("av01") -> "AV1"
+                    else -> vs.format?.name ?: "MP4"
+                }
+                VideoStreamOption(
+                    qualityLabel = "${cand.tierHeight}p",
+                    height = cand.tierHeight,
+                    fps = vs.fps.coerceAtLeast(30),
+                    videoUrl = vs.content,
+                    mimeType = vs.format?.mimeType,
+                    formatSuffix = vs.format?.suffix?.uppercase(Locale.ROOT) ?: "MP4",
+                    codecLabel = shortCodec,
+                    isVideoOnly = cand.isVideoOnly
+                )
+            }
+    }
+
+    private fun resolveTierHeight(stream: VideoStream): Int {
+        val fromResString = RESOLUTION_HEIGHT_REGEX
+            .find(stream.getResolution().orEmpty())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+        if (fromResString != null && fromResString > 0) {
+            return fromResString
+        }
+        val w = stream.width
+        val h = stream.height
+        return when {
+            w > 0 && h > 0 -> minOf(w, h) // Handles both 16:9 landscape and 9:16 vertical Shorts
+            h > 0 -> h
+            else -> 0
+        }
+    }
+
+    private fun pickDefaultVideoQuality(options: List<VideoStreamOption>): String? {
+        if (options.isEmpty()) return null
+        val preferredOrder = listOf("720p", "480p", "1080p", "360p", "240p")
+        for (preferred in preferredOrder) {
+            options.firstOrNull { it.qualityLabel == preferred }?.let { return it.qualityLabel }
+        }
+        return options.first().qualityLabel
+    }
+
     private fun selectBestAudioStream(streams: List<AudioStream>?): AudioStream? {
         if (streams.isNullOrEmpty()) return null
         val playableUrlStreams = streams.filter { it.isUrl && !it.content.isNullOrBlank() }
@@ -470,5 +612,6 @@ class YouTubeRepository {
 
     companion object {
         private const val MAX_FEED_CONCURRENCY = 3
+        private val RESOLUTION_HEIGHT_REGEX = Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
     }
 }

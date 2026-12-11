@@ -95,6 +95,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as PureStreamApp).playbackQueueManager.onAppForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            (application as PureStreamApp).playbackQueueManager.onAppForegroundChanged(false)
+        }
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -122,6 +134,7 @@ private fun PureStreamMainApp(viewModel: MainViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(MainTab.SEARCH) }
 
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val exoPlayer by viewModel.exoPlayerFlow.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val subscribedChannels by viewModel.subscribedChannels.collectAsStateWithLifecycle()
     val subscribedUrlSet by viewModel.subscribedUrlSet.collectAsStateWithLifecycle()
@@ -278,10 +291,11 @@ private fun PureStreamMainApp(viewModel: MainViewModel) {
             FullPlayerScreen(
                 playbackState = playbackState,
                 subtitleState = subtitleState,
+                exoPlayer = exoPlayer,
                 isAuthorSubscribed = isAuthorSubscribed,
                 onCollapse = { viewModel.closeFullPlayer() },
-                onToggleSubtitleMode = { viewModel.toggleSubtitleMode() },
-                onSetSubtitleMode = { enabled -> viewModel.setSubtitleMode(enabled) },
+                onSelectDisplayMode = { mode -> viewModel.setDisplayMode(mode) },
+                onSelectVideoQuality = { quality -> viewModel.selectVideoQuality(quality) },
                 onSelectSubtitleTrack = { track -> viewModel.selectSubtitleTrack(track) },
                 onRetrySubtitleLoad = { viewModel.retryLoadCurrentSubtitle() },
                 onSubtitleCueClick = { cue -> viewModel.seekToSubtitleCue(cue) },

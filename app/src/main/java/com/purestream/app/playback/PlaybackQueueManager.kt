@@ -6,16 +6,18 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.C
-import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.purestream.app.data.model.PlayerDisplayMode
 import com.purestream.app.data.model.ResolvedStream
 import com.purestream.app.data.model.SubtitleTrack
 import com.purestream.app.data.model.TrackItem
+import com.purestream.app.data.model.VideoStreamOption
 import com.purestream.app.data.remote.YouTubeRepository
 import com.purestream.app.data.repository.LocalRepository
 import com.purestream.app.util.FormatUtils
@@ -51,6 +53,10 @@ data class PlaybackUiState(
     val sleepTimerRemainingSec: Long? = null,
     val audioFormatInfo: String? = null,
     val availableSubtitles: List<SubtitleTrack> = emptyList(),
+    val displayMode: PlayerDisplayMode = PlayerDisplayMode.AUDIO,
+    val availableVideoOptions: List<VideoStreamOption> = emptyList(),
+    val selectedVideoQuality: String? = null,
+    val isVideoTrackActive: Boolean = false,
     val resolutionGeneration: Long = 0L
 ) {
     val hasPrevious: Boolean get() = currentIndex > 0
@@ -58,14 +64,8 @@ data class PlaybackUiState(
 }
 
 /**
- * Application-scoped playback queue & dynamic stream resolution manager.
- *
- * Key design guarantees:
- * 1. Queue items only store YouTube webpage URLs ([TrackItem.videoUrl]).
- * 2. Every play / track switch dynamically resolves a fresh pure-audio URL via [YouTubeRepository].
- * 3. Pre-resolves the next track in memory when the current track is within 25 seconds of ending.
- * 4. Automatically refreshes expired stream URLs if playback resumes after stream expiration.
- * 5. Persists/updates [HistoryEntity] in Room on every successful resolution & playback start.
+ * Application-scoped playback queue, dynamic stream resolution, and seamless
+ * Audio <-> HD Video (`MergingMediaSource` + `TrackSelectionParameters`) coordinator.
  */
 @OptIn(UnstableApi::class)
 class PlaybackQueueManager(
@@ -78,17 +78,27 @@ class PlaybackQueueManager(
     private val _uiState = MutableStateFlow(PlaybackUiState())
     val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
 
+    private val _exoPlayerFlow = MutableStateFlow<ExoPlayer?>(null)
+    val exoPlayerFlow: StateFlow<ExoPlayer?> = _exoPlayerFlow.asStateFlow()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
-    private var servicePlayer: Player? = null
+    private var serviceController: ServicePlayerController? = null
+    private val servicePlayer: ExoPlayer? get() = serviceController?.player
     private var mediaController: MediaController? = null
-    private var sessionInvalidateCallback: (() -> Unit)? = null
 
     private var resolveJob: Job? = null
     private var preResolveJob: Job? = null
     private var progressTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+
+    // Ephemeral in-memory active resolved stream (used for instant Audio <-> Video & quality switching)
+    private var activeResolvedStream: ResolvedStream? = null
+    private var loadedSourceHasVideo: Boolean = false
+    private var loadedVideoQuality: String? = null
+    private var isAppInForeground: Boolean = true
+    private var preferredVideoQuality: String = "720p"
 
     // Ephemeral in-memory pre-resolved next stream (valid max 8 min, NEVER persisted to disk/Room)
     private data class PreResolvedSlot(
@@ -118,7 +128,7 @@ class PlaybackQueueManager(
             // Auto-recover once if direct stream URL expired while paused
             if (current != null && autoRetryUrl != current.videoUrl) {
                 autoRetryUrl = current.videoUrl
-                emitMessage("音频直链已过期，正在重新解析最新音频流...")
+                emitMessage("媒体直链已过期，正在重新解析最新流...")
                 resolveAndStartIndex(
                     index = _uiState.value.currentIndex.coerceAtLeast(0),
                     forceRefresh = true,
@@ -126,7 +136,7 @@ class PlaybackQueueManager(
                 )
             } else {
                 _uiState.update { it.copy(isPlaying = false, isBuffering = false, isResolving = false) }
-                emitMessage("播放出错：${error.localizedMessage ?: "音频流加载失败"}")
+                emitMessage("播放出错：${error.localizedMessage ?: "媒体流加载失败"}")
             }
         }
     }
@@ -156,31 +166,206 @@ class PlaybackQueueManager(
         }
     }
 
-    internal fun attachServicePlayer(player: Player, onInvalidateCommands: () -> Unit) {
-        servicePlayer?.removeListener(playerListener)
-        servicePlayer = player
-        sessionInvalidateCallback = onInvalidateCommands
-        player.addListener(playerListener)
-        player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+    internal fun attachServiceController(controller: ServicePlayerController) {
+        serviceController?.player?.removeListener(playerListener)
+        serviceController = controller
+        _exoPlayerFlow.value = controller.player
+        controller.player.addListener(playerListener)
+        controller.player.setPlaybackSpeed(_uiState.value.playbackSpeed)
         syncPlayerState()
     }
 
-    internal fun detachServicePlayer(player: Player) {
-        if (servicePlayer === player) {
-            player.removeListener(playerListener)
-            servicePlayer = null
-            sessionInvalidateCallback = null
+    internal fun detachServiceController(controller: ServicePlayerController) {
+        if (serviceController === controller) {
+            controller.player.removeListener(playerListener)
+            serviceController = null
+            _exoPlayerFlow.value = null
         }
     }
 
-    private suspend fun awaitServicePlayer(): Player? {
-        servicePlayer?.let { return it }
+    private suspend fun awaitServiceController(): ServicePlayerController? {
+        serviceController?.let { return it }
         ensureMediaControllerConnected()
         repeat(40) {
-            servicePlayer?.let { return it }
+            serviceController?.let { return it }
             delay(50)
         }
-        return servicePlayer
+        return serviceController
+    }
+
+    // --- Seamless Mode, Quality & Foreground/Background Switching ---
+
+    /**
+     * Switches between [PlayerDisplayMode.VIDEO], [PlayerDisplayMode.AUDIO], and [PlayerDisplayMode.SUBTITLE].
+     * - Video -> Audio/Subtitle: dynamically disables `C.TRACK_TYPE_VIDEO` via `TrackSelectionParameters`
+     *   so audio plays without interruption while stopping video bandwidth immediately.
+     * - Audio/Subtitle -> Video: if already loaded with video source, re-enables `C.TRACK_TYPE_VIDEO`;
+     *   if started as pure audio, records `currentPosition` and seamlessly swaps to `MergingMediaSource`.
+     */
+    fun setDisplayMode(newMode: PlayerDisplayMode) {
+        val currentState = _uiState.value
+        if (currentState.displayMode == newMode) return
+
+        _uiState.update { it.copy(displayMode = newMode) }
+
+        if (currentState.isResolving) return
+        val controller = serviceController ?: return
+        val resolved = activeResolvedStream ?: return
+
+        if (newMode == PlayerDisplayMode.VIDEO) {
+            if (!isAppInForeground) return
+            val targetOption = findChosenVideoOption(resolved)
+            if (targetOption == null) {
+                emitMessage("该内容暂无可用视频画面流，保持纯音频播放")
+                _uiState.update { it.copy(displayMode = PlayerDisplayMode.AUDIO, isVideoTrackActive = false) }
+                return
+            }
+
+            if (loadedSourceHasVideo && loadedVideoQuality == targetOption.qualityLabel) {
+                controller.setVideoTrackDisabled(false)
+                _uiState.update {
+                    it.copy(
+                        selectedVideoQuality = targetOption.qualityLabel,
+                        isVideoTrackActive = true
+                    )
+                }
+            } else {
+                val savedPos = controller.player.currentPosition
+                    .coerceAtLeast(currentState.positionMs)
+                val shouldPlay = controller.player.isPlaying ||
+                    controller.player.playWhenReady ||
+                    currentState.isPlaying
+
+                controller.loadMergedVideoSource(
+                    resolved = resolved,
+                    videoOption = targetOption,
+                    metadata = buildMediaMetadata(resolved.track),
+                    startPositionMs = savedPos,
+                    playWhenReady = shouldPlay
+                )
+                controller.player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                loadedSourceHasVideo = true
+                loadedVideoQuality = targetOption.qualityLabel
+                _uiState.update {
+                    it.copy(
+                        selectedVideoQuality = targetOption.qualityLabel,
+                        isVideoTrackActive = true
+                    )
+                }
+            }
+        } else {
+            // Switching to AUDIO or SUBTITLE mode: disable video track seamlessly without breaking audio
+            if (loadedSourceHasVideo) {
+                controller.setVideoTrackDisabled(true)
+            }
+            _uiState.update { it.copy(isVideoTrackActive = false) }
+        }
+    }
+
+    /**
+     * Switches video resolution (e.g. 1080p / 720p / 480p / 360p) while preserving exact playback position.
+     */
+    fun selectVideoQuality(qualityLabel: String) {
+        preferredVideoQuality = qualityLabel
+        val resolved = activeResolvedStream
+        val option = resolved?.videoOptions?.firstOrNull { it.qualityLabel == qualityLabel }
+        if (resolved == null || option == null) {
+            _uiState.update { it.copy(selectedVideoQuality = qualityLabel) }
+            return
+        }
+
+        val currentState = _uiState.value
+        val nextMode = if (currentState.displayMode == PlayerDisplayMode.VIDEO) {
+            PlayerDisplayMode.VIDEO
+        } else {
+            PlayerDisplayMode.VIDEO
+        }
+
+        _uiState.update {
+            it.copy(
+                displayMode = nextMode,
+                selectedVideoQuality = option.qualityLabel
+            )
+        }
+
+        val controller = serviceController ?: return
+        if (!isAppInForeground || currentState.isResolving) return
+
+        if (loadedSourceHasVideo && loadedVideoQuality == option.qualityLabel) {
+            controller.setVideoTrackDisabled(false)
+            _uiState.update { it.copy(isVideoTrackActive = true) }
+            return
+        }
+
+        val savedPos = controller.player.currentPosition
+            .coerceAtLeast(currentState.positionMs)
+        val shouldPlay = controller.player.isPlaying ||
+            controller.player.playWhenReady ||
+            currentState.isPlaying
+
+        controller.loadMergedVideoSource(
+            resolved = resolved,
+            videoOption = option,
+            metadata = buildMediaMetadata(resolved.track),
+            startPositionMs = savedPos,
+            playWhenReady = shouldPlay
+        )
+        controller.player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+        loadedSourceHasVideo = true
+        loadedVideoQuality = option.qualityLabel
+        _uiState.update { it.copy(isVideoTrackActive = true) }
+        emitMessage("已切换画质至 ${option.qualityLabel}")
+    }
+
+    /**
+     * Called from `MainActivity.onStart` / `MainActivity.onStop`.
+     * When entering background or lock screen, immediately disables `C.TRACK_TYPE_VIDEO` so video
+     * downloading and decoding stop while audio continues uninterrupted; restores video on return.
+     */
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        if (isAppInForeground == inForeground) return
+        isAppInForeground = inForeground
+
+        val controller = serviceController ?: return
+        val currentState = _uiState.value
+
+        if (!inForeground) {
+            if (loadedSourceHasVideo) {
+                controller.setVideoTrackDisabled(true)
+            }
+            _uiState.update { it.copy(isVideoTrackActive = false) }
+        } else {
+            if (currentState.displayMode == PlayerDisplayMode.VIDEO && !currentState.isResolving) {
+                val resolved = activeResolvedStream ?: return
+                val option = findChosenVideoOption(resolved) ?: return
+
+                if (loadedSourceHasVideo && loadedVideoQuality == option.qualityLabel) {
+                    controller.setVideoTrackDisabled(false)
+                    _uiState.update { it.copy(isVideoTrackActive = true) }
+                } else {
+                    // Track advanced while screen was locked (loaded pure audio in background): upgrade seamlessly
+                    val savedPos = controller.player.currentPosition
+                        .coerceAtLeast(currentState.positionMs)
+                    val shouldPlay = controller.player.isPlaying || controller.player.playWhenReady
+                    controller.loadMergedVideoSource(
+                        resolved = resolved,
+                        videoOption = option,
+                        metadata = buildMediaMetadata(resolved.track),
+                        startPositionMs = savedPos,
+                        playWhenReady = shouldPlay
+                    )
+                    controller.player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                    loadedSourceHasVideo = true
+                    loadedVideoQuality = option.qualityLabel
+                    _uiState.update {
+                        it.copy(
+                            selectedVideoQuality = option.qualityLabel,
+                            isVideoTrackActive = true
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // --- Public Playback Actions ---
@@ -198,7 +383,7 @@ class PlaybackQueueManager(
 
         val placeholder = TrackItem(
             videoUrl = canonicalUrl,
-            title = "正在解析 YouTube 音频...",
+            title = "正在解析 YouTube 媒体流...",
             uploaderName = canonicalUrl
         )
         playQueue(listOf(placeholder), startIndex = 0)
@@ -217,10 +402,12 @@ class PlaybackQueueManager(
                 currentTrack = tracks[validIndex],
                 positionMs = 0L,
                 durationMs = tracks[validIndex].durationSeconds * 1000L,
-                audioFormatInfo = null
+                audioFormatInfo = null,
+                availableVideoOptions = emptyList(),
+                isVideoTrackActive = false
             )
         }
-        sessionInvalidateCallback?.invoke()
+        serviceController?.invalidateSessionCommands()
         resolveAndStartIndex(validIndex)
     }
 
@@ -236,12 +423,11 @@ class PlaybackQueueManager(
         val insertIndex = (currentState.currentIndex + 1).coerceAtMost(mutableQueue.size)
         mutableQueue.add(insertIndex, track)
 
-        // Invalidate pre-resolved slot because the upcoming track just changed
         preResolvedSlot = null
         preResolveJob?.cancel()
 
         _uiState.update { it.copy(queue = mutableQueue) }
-        sessionInvalidateCallback?.invoke()
+        serviceController?.invalidateSessionCommands()
         emitMessage("已设为下一首播放：${track.title}")
     }
 
@@ -289,10 +475,12 @@ class PlaybackQueueManager(
                 currentTrack = it.queue[nextIndex],
                 positionMs = 0L,
                 durationMs = it.queue[nextIndex].durationSeconds * 1000L,
-                audioFormatInfo = null
+                audioFormatInfo = null,
+                availableVideoOptions = emptyList(),
+                isVideoTrackActive = false
             )
         }
-        sessionInvalidateCallback?.invoke()
+        serviceController?.invalidateSessionCommands()
         resolveAndStartIndex(nextIndex)
     }
 
@@ -310,10 +498,12 @@ class PlaybackQueueManager(
                 currentTrack = it.queue[prevIndex],
                 positionMs = 0L,
                 durationMs = it.queue[prevIndex].durationSeconds * 1000L,
-                audioFormatInfo = null
+                audioFormatInfo = null,
+                availableVideoOptions = emptyList(),
+                isVideoTrackActive = false
             )
         }
-        sessionInvalidateCallback?.invoke()
+        serviceController?.invalidateSessionCommands()
         resolveAndStartIndex(prevIndex)
     }
 
@@ -326,10 +516,12 @@ class PlaybackQueueManager(
                 currentTrack = it.queue[index],
                 positionMs = 0L,
                 durationMs = it.queue[index].durationSeconds * 1000L,
-                audioFormatInfo = null
+                audioFormatInfo = null,
+                availableVideoOptions = emptyList(),
+                isVideoTrackActive = false
             )
         }
-        sessionInvalidateCallback?.invoke()
+        serviceController?.invalidateSessionCommands()
         resolveAndStartIndex(index)
     }
 
@@ -399,12 +591,18 @@ class PlaybackQueueManager(
 
         resolveJob?.cancel()
         resolveJob = scope.launch {
+            activeResolvedStream = null
+            loadedSourceHasVideo = false
+            loadedVideoQuality = null
+
             _uiState.update {
                 it.copy(
                     isResolving = true,
                     currentTrack = targetTrack,
                     currentIndex = index,
-                    availableSubtitles = emptyList()
+                    availableSubtitles = emptyList(),
+                    availableVideoOptions = emptyList(),
+                    isVideoTrackActive = false
                 )
             }
             servicePlayer?.pause()
@@ -424,6 +622,7 @@ class PlaybackQueueManager(
 
             result.onSuccess { resolved ->
                 autoRetryUrl = null
+                activeResolvedStream = resolved
                 val enrichedTrack = resolved.track
                 val formatBadge = buildString {
                     append(resolved.formatSuffix.uppercase(Locale.ROOT))
@@ -432,7 +631,8 @@ class PlaybackQueueManager(
                     }
                 }
 
-                // Update queue item metadata (title/author/thumbnail/duration) while keeping only videoUrl
+                val chosenVideoOption = findChosenVideoOption(resolved)
+
                 _uiState.update { state ->
                     val updatedQueue = state.queue.toMutableList()
                     if (index in updatedQueue.indices &&
@@ -447,45 +647,49 @@ class PlaybackQueueManager(
                         durationMs = (enrichedTrack.durationSeconds * 1000L).coerceAtLeast(state.durationMs),
                         audioFormatInfo = formatBadge,
                         availableSubtitles = resolved.subtitles,
+                        availableVideoOptions = resolved.videoOptions,
+                        selectedVideoQuality = chosenVideoOption?.qualityLabel,
                         resolutionGeneration = state.resolutionGeneration + 1L
                     )
                 }
 
-                val player = awaitServicePlayer()
-                if (player == null) {
+                val controller = awaitServiceController()
+                if (controller == null) {
                     _uiState.update { it.copy(isResolving = false) }
                     emitMessage("播放服务启动失败，请重试")
                     return@onSuccess
                 }
 
-                val metadataBuilder = MediaMetadata.Builder()
-                    .setTitle(enrichedTrack.title)
-                    .setArtist(enrichedTrack.uploaderName)
-                    .setDisplayTitle(enrichedTrack.title)
-                    .setSubtitle(enrichedTrack.uploaderName)
-                    .setExtras(
-                        Bundle().apply {
-                            putString("videoUrl", enrichedTrack.videoUrl)
-                            putString("uploaderUrl", enrichedTrack.uploaderUrl)
-                        }
-                    )
+                val metadata = buildMediaMetadata(enrichedTrack)
 
-                if (enrichedTrack.thumbnailUrl.isNotBlank()) {
-                    metadataBuilder.setArtworkUri(Uri.parse(enrichedTrack.thumbnailUrl))
+                if (_uiState.value.displayMode == PlayerDisplayMode.VIDEO &&
+                    isAppInForeground &&
+                    chosenVideoOption != null
+                ) {
+                    controller.loadMergedVideoSource(
+                        resolved = resolved,
+                        videoOption = chosenVideoOption,
+                        metadata = metadata,
+                        startPositionMs = startPositionMs,
+                        playWhenReady = true
+                    )
+                    loadedSourceHasVideo = true
+                    loadedVideoQuality = chosenVideoOption.qualityLabel
+                    _uiState.update { it.copy(isVideoTrackActive = true) }
+                } else {
+                    controller.loadPureAudioSource(
+                        resolved = resolved,
+                        metadata = metadata,
+                        startPositionMs = startPositionMs,
+                        playWhenReady = true
+                    )
+                    loadedSourceHasVideo = false
+                    loadedVideoQuality = null
+                    _uiState.update { it.copy(isVideoTrackActive = false) }
                 }
 
-                val mediaItemBuilder = MediaItem.Builder()
-                    .setMediaId(enrichedTrack.videoUrl)
-                    .setUri(resolved.audioStreamUrl)
-                    .setMediaMetadata(metadataBuilder.build())
-
-                resolved.mimeType?.let { mediaItemBuilder.setMimeType(it) }
-
-                player.setMediaItem(mediaItemBuilder.build(), startPositionMs)
-                player.setPlaybackSpeed(_uiState.value.playbackSpeed)
-                player.prepare()
-                player.play()
-                sessionInvalidateCallback?.invoke()
+                controller.player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+                controller.invalidateSessionCommands()
 
                 // Record / bump deduplicated history entry in Room
                 launch(Dispatchers.IO) {
@@ -497,7 +701,6 @@ class PlaybackQueueManager(
                 _uiState.update { it.copy(isResolving = false, isBuffering = false, isPlaying = false) }
                 emitMessage(FormatUtils.friendlyErrorMessage(throwable))
 
-                // If playing a multi-track queue and one track fails, gently skip to the next after notice
                 val latestState = _uiState.value
                 if (latestState.queue.size > 1 && latestState.hasNext) {
                     delay(1_200L)
@@ -505,6 +708,36 @@ class PlaybackQueueManager(
                 }
             }
         }
+    }
+
+    private fun findChosenVideoOption(resolved: ResolvedStream): VideoStreamOption? {
+        val options = resolved.videoOptions
+        if (options.isEmpty()) return null
+        val selectedLabel = _uiState.value.selectedVideoQuality ?: preferredVideoQuality
+        options.firstOrNull { it.qualityLabel == selectedLabel }?.let { return it }
+        options.firstOrNull { it.qualityLabel == preferredVideoQuality }?.let { return it }
+        resolved.defaultVideoQuality?.let { def ->
+            options.firstOrNull { it.qualityLabel == def }?.let { return it }
+        }
+        return options.first()
+    }
+
+    private fun buildMediaMetadata(track: TrackItem): MediaMetadata {
+        val builder = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.uploaderName)
+            .setDisplayTitle(track.title)
+            .setSubtitle(track.uploaderName)
+            .setExtras(
+                Bundle().apply {
+                    putString("videoUrl", track.videoUrl)
+                    putString("uploaderUrl", track.uploaderUrl)
+                }
+            )
+        if (track.thumbnailUrl.isNotBlank()) {
+            builder.setArtworkUri(Uri.parse(track.thumbnailUrl))
+        }
+        return builder.build()
     }
 
     private fun onCurrentTrackEnded() {

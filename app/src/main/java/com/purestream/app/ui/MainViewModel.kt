@@ -3,6 +3,7 @@ package com.purestream.app.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.media3.exoplayer.ExoPlayer
 import com.purestream.app.PureStreamApp
 import com.purestream.app.data.local.HistoryEntity
 import com.purestream.app.data.local.PlaylistEntity
@@ -10,6 +11,7 @@ import com.purestream.app.data.local.PlaylistSummary
 import com.purestream.app.data.local.PlaylistTrackEntity
 import com.purestream.app.data.local.SubscribedChannelEntity
 import com.purestream.app.data.model.ChannelItem
+import com.purestream.app.data.model.PlayerDisplayMode
 import com.purestream.app.data.model.SearchFilter
 import com.purestream.app.data.model.SubtitleCue
 import com.purestream.app.data.model.SubtitleTrack
@@ -87,6 +89,7 @@ class MainViewModel(
 
     // --- Playback State & Snackbar Events ---
     val playbackState: StateFlow<PlaybackUiState> = playbackQueueManager.uiState
+    val exoPlayerFlow: StateFlow<ExoPlayer?> = playbackQueueManager.exoPlayerFlow
     val snackbarEvents: SharedFlow<String> = playbackQueueManager.snackbarEvents
 
     // --- Search State ---
@@ -621,14 +624,16 @@ class MainViewModel(
         }
     }
 
-    // --- Lyrics-Style Synchronized Subtitles ---
+    // --- Display Mode (Video / Audio / Subtitle), Video Quality & Subtitles ---
 
-    fun toggleSubtitleMode() {
-        _subtitleState.update { it.copy(isSubtitleMode = !it.isSubtitleMode) }
+    fun setDisplayMode(mode: PlayerDisplayMode) {
+        playbackQueueManager.setDisplayMode(mode)
+        _subtitleState.update { it.copy(isSubtitleMode = mode == PlayerDisplayMode.SUBTITLE) }
     }
 
-    fun setSubtitleMode(enabled: Boolean) {
-        _subtitleState.update { it.copy(isSubtitleMode = enabled) }
+    fun selectVideoQuality(qualityLabel: String) {
+        playbackQueueManager.selectVideoQuality(qualityLabel)
+        _subtitleState.update { it.copy(isSubtitleMode = false) }
     }
 
     /**
@@ -652,9 +657,13 @@ class MainViewModel(
         }
 
         preferredSubtitleLanguageTag = track.languageTag
+        val currentlyInVideo = playbackState.value.displayMode == PlayerDisplayMode.VIDEO
+        if (!currentlyInVideo) {
+            playbackQueueManager.setDisplayMode(PlayerDisplayMode.SUBTITLE)
+        }
         _subtitleState.update {
             it.copy(
-                isSubtitleMode = true,
+                isSubtitleMode = !currentlyInVideo,
                 isDisabledByUser = false
             )
         }
